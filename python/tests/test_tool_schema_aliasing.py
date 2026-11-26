@@ -151,6 +151,80 @@ def test_alias_tool_input_schema_dereferences_refs_before_aliasing():
     }
 
 
+def _property_names(schema):
+    if isinstance(schema, list):
+        for item in schema:
+            yield from _property_names(item)
+    elif isinstance(schema, dict):
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            yield from properties
+        for value in schema.values():
+            yield from _property_names(value)
+
+
+def test_alias_tool_input_schema_aliases_properties_inside_composed_schemas():
+    # Pydantic emits ``Optional[Model]`` as ``anyOf: [{"$ref": ...}, {"type": "null"}]``.
+    schema = {
+        "type": "object",
+        "properties": {
+            "filter": {
+                "anyOf": [{"$ref": "#/$defs/ODataFilter"}, {"type": "null"}],
+            },
+            "attachments": {
+                "anyOf": [
+                    {"type": "array", "items": {"$ref": "#/$defs/Attachment"}},
+                    {"type": "null"},
+                ],
+            },
+            "target": {
+                "oneOf": [
+                    {"type": "string"},
+                    {
+                        "type": "object",
+                        "properties": {"from": {"type": "string"}},
+                        "required": ["from"],
+                    },
+                ],
+            },
+        },
+        "$defs": {
+            "ODataFilter": {
+                "type": "object",
+                "properties": {"$top": {"type": "integer"}},
+                "required": ["$top"],
+            },
+            "Attachment": {
+                "type": "object",
+                "properties": {"@odata.type": {"type": "string"}},
+            },
+        },
+    }
+
+    aliases = alias_tool_input_schema(schema)
+
+    names = list(_property_names(aliases.schema))
+    assert "param_top" in names
+    assert all(ANTHROPIC_PROPERTY_RE.fullmatch(name) for name in names), names
+    filter_branch = aliases.schema["properties"]["filter"]["anyOf"][0]
+    assert filter_branch["required"] == ["param_top"]
+
+    assert aliases.restore_arguments(
+        {
+            "filter": {"param_top": 10},
+            "attachments": [{"param_odata_type": "#microsoft.graph.fileAttachment"}],
+            "target": {"from_rs": "sender@example.com"},
+        }
+    ) == {
+        "filter": {"$top": 10},
+        "attachments": [{"@odata.type": "#microsoft.graph.fileAttachment"}],
+        "target": {"from": "sender@example.com"},
+    }
+    assert aliases.restore_arguments(
+        {"filter": None, "attachments": None, "target": "inbox"}
+    ) == {"filter": None, "attachments": None, "target": "inbox"}
+
+
 def test_gemini_manual_response_restores_provider_visible_aliases(monkeypatch):
     google_module = types.ModuleType("google")
     genai_module = types.ModuleType("google.genai")

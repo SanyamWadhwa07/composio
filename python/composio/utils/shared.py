@@ -269,8 +269,10 @@ def alias_tool_input_schema(schema: t.Dict) -> ToolSchemaAliases:
     characters so the same provider-facing schema is accepted by
     Anthropic-style tool schema validators. Internal JSON Schema references are
     inlined before aliasing so referenced object properties are exposed through
-    the same safe names. If two properties would expose the same alias, an
-    :class:`InvalidSchemaError` is raised instead of guessing.
+    the same safe names. Properties inside ``anyOf``/``oneOf``/``allOf``
+    branches are aliased too, and when two branches restore the same alias
+    differently the first branch wins. If two properties would expose the
+    same alias, an :class:`InvalidSchemaError` is raised instead of guessing.
     """
     aliased_schema = t.cast(
         t.Dict[str, t.Any],
@@ -329,23 +331,49 @@ def _alias_schema_properties(schema: t.Dict[str, t.Any]) -> t.Tuple[dict, dict]:
     return schema, aliases
 
 
+def _composed_branches(schema: t.Dict[str, t.Any]) -> t.List[t.Dict[str, t.Any]]:
+    """Return the ``anyOf``/``oneOf``/``allOf`` branches that describe the same value."""
+    return [
+        branch
+        for keyword in ("anyOf", "oneOf", "allOf")
+        if isinstance(schema.get(keyword), list)
+        for branch in schema[keyword]
+        if isinstance(branch, dict)
+    ]
+
+
+def _merge_aliases(target: t.Dict[str, t.Any], source: t.Dict[str, t.Any]) -> None:
+    """Merge a branch's aliases into the value's aliases; the first branch wins."""
+    for key, value in source.items():
+        existing = target.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            _merge_aliases(existing, value)
+        else:
+            target.setdefault(key, value)
+
+
 def _alias_nested_object_schema(
     property_schema: t.Dict[str, t.Any],
 ) -> t.Tuple[dict, dict]:
-    if not isinstance(property_schema.get("properties"), dict):
-        return property_schema, {}
-    return _alias_schema_properties(property_schema)
+    aliases: t.Dict[str, t.Any] = {}
+    if isinstance(property_schema.get("properties"), dict):
+        property_schema, aliases = _alias_schema_properties(property_schema)
+    for branch in _composed_branches(property_schema):
+        _merge_aliases(aliases, _alias_nested_object_schema(branch)[1])
+    return property_schema, aliases
 
 
 def _alias_nested_array_schema(
     property_schema: t.Dict[str, t.Any],
 ) -> t.Tuple[dict, dict]:
+    aliases: t.Dict[str, t.Any] = {}
     items_schema = property_schema.get("items")
-    if not isinstance(items_schema, dict):
-        return property_schema, {}
-    aliased_items, aliases = _alias_schema_properties(items_schema)
-    if aliases:
-        property_schema["items"] = aliased_items
+    if isinstance(items_schema, dict):
+        aliased_items, aliases = _alias_nested_object_schema(items_schema)
+        if aliases:
+            property_schema["items"] = aliased_items
+    for branch in _composed_branches(property_schema):
+        _merge_aliases(aliases, _alias_nested_array_schema(branch)[1])
     return property_schema, aliases
 
 
